@@ -42,25 +42,36 @@ usage() {
   sed -n '3,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
-MODE="${1:-tui}"
-case "${MODE}" in
-  tui | server | web | web-off | attach | run | mcp | upgrade | -h | --help) : ;;
-  *) MODE="tui" ;;  # first arg is a project dir
+# A first argument that is not a mode name is the TUI's project dir.
+MODE="tui"
+case "${1:-}" in
+  tui | server | web | web-off | attach | run | mcp | upgrade)
+    MODE="$1"
+    shift
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
 esac
-if [[ "${MODE}" != "tui" ]]; then
-  shift || true
-else
-  : # keep the dir argument in $1
-fi
 
-if [[ "${MODE}" == "-h" || "${MODE}" == "--help" ]]; then
-  usage
-  exit 0
-fi
+# These two need none of the setup below (no config, binary or vLLM endpoint).
+do_unpublish_tailnet() {
+  local cli
+  if ! cli="$(oc_find_tailscale)"; then
+    oc_die "tailscale not found — nothing to unpublish."
+  fi
+  oc_tailscale_cli "${cli}" serve reset
+  echo "tailscale serve config removed — the web UI is loopback-only again."
+}
 
-if [[ "${MODE}" == "upgrade" ]]; then
-  exec "${SCRIPT_DIR}/install.sh"
-fi
+case "${MODE}" in
+  upgrade) exec "${SCRIPT_DIR}/install.sh" ;;
+  web-off)
+    do_unpublish_tailnet
+    exit
+    ;;
+esac
 
 # --- 1. config + environment -------------------------------------------------
 oc_load_env
@@ -79,7 +90,6 @@ if ! oc_resolve_binary >/dev/null 2>&1; then
 fi
 OPENCODE_BIN="$(oc_resolve_binary)"
 
-# The TUI is an interactive program: never wrap it in a pipe or subshell.
 PY="$(command -v python3 || true)"
 
 # --- 3. preflight: the model -------------------------------------------------
@@ -117,10 +127,10 @@ start_notifier() {
     oc_warn "        Set a random NTFY_TOPIC in ${SCRIPT_DIR}/.env (install.sh generates one)."
   fi
 
-  # 4a. local ntfy server — only when pointing at the loopback default and
+  # 4a. local ntfy server — only when pointing at a loopback address and
   #     Docker is present; a remote NTFY_SERVER (e.g. https://ntfy.sh) skips it.
-  if [[ "${NTFY_SERVER:-http://127.0.0.1:2020}" == http://127.0.0.1:* \
-        || "${NTFY_SERVER:-http://127.0.0.1:2020}" == http://localhost:* ]]; then
+  local server="${NTFY_SERVER:-http://127.0.0.1:2020}"
+  if [[ "${server}" == http://127.0.0.1:* || "${server}" == http://localhost:* ]]; then
     if command -v docker >/dev/null 2>&1; then
       if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx ntfy; then
         local ntfy_dir
@@ -163,6 +173,10 @@ maybe_start_notifier() {
 }
 
 oc_export_env
+# --auto for the modes that accept it (TUI and `run`). Expanded below as
+# ${AUTO_ARGS[@]+...} because bash 3.2 + set -u rejects an empty array.
+AUTO_ARGS=()
+[[ "${OPENCODE_AUTO}" == "yes" ]] && AUTO_ARGS=("--auto")
 
 # Attach the TUI to the server already running on OPENCODE_SERVER_PORT. Shared
 # by `run.sh attach` and by `run.sh server` when it finds its own server up.
@@ -274,15 +288,6 @@ do_publish_tailnet() {
   echo "  web UI Add-server URL must be exactly ${url}"
 }
 
-do_unpublish_tailnet() {
-  local cli
-  if ! cli="$(oc_find_tailscale)"; then
-    oc_die "tailscale not found — nothing to unpublish."
-  fi
-  oc_tailscale_cli "${cli}" serve reset
-  echo "tailscale serve config removed — the web UI is loopback-only again."
-}
-
 echo
 echo "OpenCode (native)     : ${OPENCODE_BIN} ($(oc_installed_version))"
 echo "config                : ${OPENCODE_CONFIG_FILE}"
@@ -304,14 +309,8 @@ case "${MODE}" in
       oc_die "'${PROJECT_DIR}' is not a directory (usage: ./run.sh [project-dir])"
     fi
     cd "${PROJECT_DIR}" || exit 1
-    AUTO_ARGS=()
-    [[ "${OPENCODE_AUTO}" == "yes" ]] && AUTO_ARGS=("--auto")
     # exec so Ctrl+C and the process lifecycle stay clean.
-    if (( ${#AUTO_ARGS[@]} > 0 )); then
-      exec "${OPENCODE_BIN}" "${AUTO_ARGS[@]}" "${PROJECT_DIR}"
-    else
-      exec "${OPENCODE_BIN}" "${PROJECT_DIR}"
-    fi
+    exec "${OPENCODE_BIN}" ${AUTO_ARGS[@]+"${AUTO_ARGS[@]}"} "${PROJECT_DIR}"
     ;;
 
   server | web)
@@ -325,10 +324,6 @@ case "${MODE}" in
     do_server "${1:-$PWD}"
     ;;
 
-  web-off)
-    do_unpublish_tailnet
-    ;;
-
   attach)
     do_attach "${1:-$PWD}"
     ;;
@@ -340,12 +335,7 @@ case "${MODE}" in
     fi
     # opencode needs a project dir; use the CWD the caller ran from. A -m is
     # optional because the profile already selects dgx-vllm/<model>.
-    AUTO_ARGS=()
-    [[ "${OPENCODE_AUTO}" == "yes" ]] && AUTO_ARGS=("--auto")
-    if (( ${#AUTO_ARGS[@]} > 0 )); then
-      exec "${OPENCODE_BIN}" run "${AUTO_ARGS[@]}" "$@"
-    fi
-    exec "${OPENCODE_BIN}" run "$@"
+    exec "${OPENCODE_BIN}" run ${AUTO_ARGS[@]+"${AUTO_ARGS[@]}"} "$@"
     ;;
 
   mcp)
@@ -353,10 +343,5 @@ case "${MODE}" in
     # {env:TAVILY_MCP_URL} substitution and OPENCODE_CONFIG only exist here);
     # calling `opencode mcp list` directly reads the global config instead.
     exec "${OPENCODE_BIN}" mcp "$@"
-    ;;
-
-  *)
-    usage
-    exit 2
     ;;
 esac

@@ -29,10 +29,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib_stack.sh
 source "${SCRIPT_DIR}/lib_stack.sh"
 
+usage() {
+  echo "usage: ./opencode_native/install.sh [--check]"
+}
+
 CHECK_ONLY=0
-if [[ "${1:-}" == "--check" ]]; then
-  CHECK_ONLY=1
-fi
+case "${1:-}" in
+  "") ;;
+  --check) CHECK_ONLY=1 ;;
+  -h | --help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
 
 # --- 1. prerequisites -------------------------------------------------------
 need() {
@@ -42,7 +49,6 @@ need() {
     exit 1
   fi
 }
-need bash  "This script needs bash (macOS ships 3.2, which is enough)."
 need curl  "Install curl:  brew install curl"
 need git   "opencode snapshots worktree changes with git:  brew install git"
 
@@ -61,9 +67,9 @@ fi
 # Install methods, in the order install.sh considers them:
 #   curl  — official installer, binary under ~/.opencode/bin (no Node needed);
 #   npm   — the opencode-ai package into your npm global prefix.
-# An existing binary is kept (and upgraded in place) unless
-# OPENCODE_INSTALL_METHOD forces a specific one, so re-running never surprises
-# you by swapping how opencode arrived.
+# An existing binary is upgraded the way it arrived (to OPENCODE_VERSION if
+# pinned), so re-running never swaps how opencode was installed unless
+# OPENCODE_INSTALL_METHOD forces a specific method.
 INSTALL_METHOD="${OPENCODE_INSTALL_METHOD:-}"
 HAVE_OPENCODE=0
 if oc_resolve_binary >/dev/null 2>&1; then
@@ -104,6 +110,28 @@ install_via_npm() {
   npm install -g "${pkg}" >/dev/null 2>&1
 }
 
+# Upgrade the binary already on PATH. An install from anywhere else (Homebrew,
+# say) is left to its own package manager. npm is called directly, without
+# install_via_npm's fallback: a failed upgrade must not move the npm prefix.
+upgrade_existing() {
+  local bin npm_prefix=""
+  bin="$(oc_resolve_binary)"
+  command -v npm >/dev/null 2>&1 && npm_prefix="$(npm prefix -g 2>/dev/null)"
+  if [[ "${bin}" == "${HOME}/.opencode/bin/opencode" ]]; then
+    install_via_curl
+  elif [[ -n "${npm_prefix}" && "${bin}" == "${npm_prefix}/bin/opencode" ]]; then
+    local version="${OPENCODE_VERSION:-latest}"
+    npm install -g "opencode-ai@${version#v}"
+  else
+    oc_warn "${bin} was not installed by this script — upgrade it with"
+    oc_warn "        the tool that installed it."
+  fi
+}
+
+# Reported at the end, so a failed upgrade (offline, say) does not stop the
+# rest of the setup but still fails the run.
+UPGRADE_FAILED=0
+
 if [[ "${CHECK_ONLY}" != "1" ]]; then
   case "${INSTALL_METHOD}" in
     curl)
@@ -117,12 +145,9 @@ if [[ "${CHECK_ONLY}" != "1" ]]; then
       ;;
     "")
       if [[ "${HAVE_OPENCODE}" == "1" ]]; then
-        echo "opencode found: $(oc_resolve_binary)"
-      elif command -v curl >/dev/null 2>&1 && install_via_curl; then
-        :
-      elif install_via_npm; then
-        :
-      else
+        echo "upgrading $(oc_resolve_binary)..."
+        upgrade_existing || UPGRADE_FAILED=1
+      elif ! install_via_curl && ! install_via_npm; then
         oc_die "could not install opencode. Install it yourself:
   curl -fsSL https://opencode.ai/install | bash     (binary in ~/.opencode/bin)
   npm install -g opencode-ai                        (needs Node)
@@ -144,7 +169,7 @@ fi
 OPENCODE_BIN="$(oc_resolve_binary)"
 OPENCODE_VER="$(oc_installed_version)"
 echo "opencode  ${OPENCODE_VER:-unknown} (${OPENCODE_BIN})"
-if [[ -n "${OPENCODE_VERSION:-}" && "${OPENCODE_VER}" != "${OPENCODE_VERSION#v}" ]]; then
+if [[ "${UPGRADE_FAILED}" == "0" && -n "${OPENCODE_VERSION:-}" && "${OPENCODE_VER}" != "${OPENCODE_VERSION#v}" ]]; then
   oc_die "opencode on PATH is ${OPENCODE_VER:-unknown} but you pinned OPENCODE_VERSION=${OPENCODE_VERSION}.
 A stale copy elsewhere on PATH is shadowing it (check: type -a opencode)."
 fi
@@ -178,7 +203,9 @@ else
   fi
   # Strip // comments and trailing commas, then parse — a broken template
   # should fail here rather than as an opaque opencode error later.
-  if ! python3 - "${OPENCODE_CONFIG_FILE}" <<'PY' 2>/dev/null
+  if ! command -v python3 >/dev/null 2>&1; then
+    oc_warn "python3 not found — skipping the syntax check of ${OPENCODE_CONFIG_FILE}"
+  elif ! python3 - "${OPENCODE_CONFIG_FILE}" <<'PY' 2>/dev/null
 import json, re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 src = re.sub(r'"(?:\\.|[^"\\])*"', lambda m: re.sub(r'//', '\x00\x00', m.group(0)), src)
@@ -198,7 +225,9 @@ if [[ -f "${SCRIPT_DIR}/.env" ]]; then
 elif [[ "${CHECK_ONLY}" == "1" ]]; then
   oc_die "no .env yet — run ./opencode_native/install.sh (without --check)"
 else
-  cp "${SCRIPT_DIR}/example.env" "${SCRIPT_DIR}/.env"
+  # 600 from the start: it holds credentials even if filling them fails below.
+  install -m 600 "${SCRIPT_DIR}/example.env" "${SCRIPT_DIR}/.env" \
+    || oc_die "could not create ${SCRIPT_DIR}/.env"
   echo ".env      : created from example.env — edit it to taste"
   # Both values are credentials and must never survive as placeholders: the
   # server password guards an endpoint that runs shell as you, and on an
@@ -217,7 +246,6 @@ print(topic)
 PY
 )"
   if [[ -n "${FILLED}" ]]; then
-    chmod 600 "${SCRIPT_DIR}/.env" 2>/dev/null || true
     echo "            random OPENCODE_SERVER_PASSWORD generated (server mode uses it)"
     echo "            random NTFY_TOPIC set (${FILLED}) — use the same topic on the"
     echo "            phone and in ntfy/.env once you enable notifications"
@@ -245,6 +273,9 @@ case "${VLLM_CHECK}" in
 esac
 
 echo
+if [[ "${UPGRADE_FAILED}" == "1" ]]; then
+  oc_die "setup finished, but opencode was NOT upgraded (see above)."
+fi
 if [[ "${CHECK_ONLY}" == "1" ]]; then
   echo "check passed."
 else

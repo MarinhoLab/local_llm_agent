@@ -81,7 +81,7 @@ lives in a config file, which `install.sh` generates from
 **No secret lives in the file** — the key is substituted from the environment
 at launch, which is also why you always launch through `run.sh`. To customise
 (temperature, extra providers, agents): edit
-`opencode-state/config/opencode.json`, or set `OPENCODE_CONFIG` in `.env` to
+`opencode-state/config/opencode.json`, or set `OPENCODE_CONFIG_FILE` in `.env` to
 your own file. `install.sh` never overwrites an edited copy.
 
 ## Web search

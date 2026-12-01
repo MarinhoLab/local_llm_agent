@@ -206,23 +206,19 @@ oc_vllm_port() {
   [[ "${port}" =~ ^[0-9]+$ ]] && echo "${port}" || echo "8000"
 }
 
-# 0 = the model is reachable and served, 1 = not. Prints a one-line reason on
-# failure (non-fatal for the caller).
+# Echo "ok", "unreachable" or "served-models-mismatch"; return 0 only for "ok".
 oc_check_vllm() {
-  local url="${VLLM_BASE_URL%/}"
-  if ! curl -fsS --max-time 5 "${url}/models" \
-        -H "Authorization: Bearer ${VLLM_API_KEY}" >/dev/null 2>&1; then
+  local models
+  if ! models="$(curl -fsS --max-time 5 "${VLLM_BASE_URL%/}/models" \
+        -H "Authorization: Bearer ${VLLM_API_KEY}" 2>/dev/null)"; then
     echo "unreachable"
     return 1
   fi
-  if ! curl -fsS --max-time 5 "${url}/models" \
-        -H "Authorization: Bearer ${VLLM_API_KEY}" \
-        | grep -q "\"id\"[[:space:]]*:[[:space:]]*\"${VLLM_MODEL_ID}\""; then
+  if ! grep -q "\"id\"[[:space:]]*:[[:space:]]*\"${VLLM_MODEL_ID}\"" <<<"${models}"; then
     echo "served-models-mismatch"
     return 1
   fi
   echo "ok"
-  return 0
 }
 
 # Print the SSH tunnel to start when the endpoint is down.
